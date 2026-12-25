@@ -35,6 +35,10 @@ class Orientation:
         volume = volume.flip(self._flip) if self._flip else volume
         return volume.permute(*[self._order.index(d) for d in range(3)]).contiguous()
 
+    def shape(self, xyz: Sequence[int]) -> Tuple[int, ...]:
+        """Размер сетки source (x, y, z) -> размер развёрнутого массива (z, y, x)."""
+        return tuple(xyz[a] for a in reversed(self.axis))
+
     def spacing(self, xyz: Sequence[float]) -> Tuple[float, ...]:
         """Шаг сетки source (x, y, z) -> шаг развёрнутого массива в порядке измерений (z, y, x)."""
         return tuple(xyz[a] for a in reversed(self.axis))

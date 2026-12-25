@@ -1,6 +1,10 @@
 """
 Чтение снимка и запись масок в NIfTI.
 
+Уменьшенный снимок. Отправка по сети дольше всего расчёта, поэтому снимок можно прислать уже в сетке сети: диапазон сети,
+кубический пересчёт как в resample.py, округление до целых HU. Это обычный .nii.gz, а заголовок исходного снимка лежит
+в нём расширением NIfTI: после слова FULLGRID все 348 байт. По нему маски пишутся в исходной сетке.
+
 Снимок КЛКТ весит сотни мегабайт в gzip, и обычная распаковка в один поток занимает заметную долю всего времени.
 rapidgzip распаковывает обычный .gz всеми ядрами, isal быстро сжимает. Если их нет, работает стандартный gzip.
 """
@@ -10,7 +14,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import nibabel as nib
 import numpy as np
@@ -30,6 +34,7 @@ def cpu_quota() -> int:
 
 
 THREADS = cpu_quota()
+FULL_GRID = b'FULLGRID'                   # метка расширения NIfTI с заголовком исходного снимка
 
 
 @dataclass
@@ -38,8 +43,9 @@ class Volume:
     raw: np.ndarray                  # (z, y, x) как в файле; истинное значение = raw * slope + intercept
     slope: float
     intercept: float
-    header: nib.Nifti1Header
+    header: nib.Nifti1Header         # у уменьшенного снимка - заголовок исходного: в этой сетке пишутся маски
     affine: np.ndarray               # RAS, как в nibabel
+    full_shape: Optional[Tuple[int, ...]] = None     # (x, y, z) исходного снимка, если прислан уменьшенный
 
 
 @dataclass
@@ -96,9 +102,17 @@ def _read_bytes(path: str) -> memoryview:
         return memoryview(f.read())
 
 
+def _full_header(start) -> Optional[nib.Nifti1Header]:
+    """Заголовок исходного снимка из уменьшенного; None у обычного файла. start: начало распакованного файла."""
+    start = bytes(start[:716])
+    if len(start) < 716 or start[348] != 1 or start[360:368] != FULL_GRID:
+        return None
+    return nib.Nifti1Header(start[368:])
+
+
 def read_volume(path: str) -> Volume:
     data = _read_bytes(path)
-    header = nib.Nifti1Header.from_fileobj(io.BytesIO(data[:352]))
+    header = nib.Nifti1Header(bytes(data[:348]))
     shape = header.get_data_shape()
     if len(shape) == 4 and shape[3] == 1:
         shape = shape[:3]
@@ -111,12 +125,21 @@ def read_volume(path: str) -> Volume:
     if raw.dtype not in (np.int16, np.uint8, np.int8, np.int32, np.float32):
         raw = raw.astype(np.int32 if raw.dtype == np.uint16 else np.float32)
     slope, intercept = header.get_slope_inter()
+    full = _full_header(data)
     return Volume(path, raw, 1. if slope is None else float(slope), 0. if intercept is None else float(intercept),
-                  header, header.get_best_affine())
+                  header if full is None else full, (header if full is None else full).get_best_affine(),
+                  None if full is None else tuple(full.get_data_shape()))
 
 
 def read_geometry(path: str) -> Geometry:
-    """Геометрия глазами SimpleITK (читается только заголовок файла)."""
+    """Геометрия исходного снимка глазами SimpleITK (читается только заголовок файла)."""
+    if path.endswith('.gz'):
+        with gzip.open(path, 'rb') as f:
+            full = _full_header(f.read(716))
+        if full is not None:
+            lps = np.diag([-1., -1., 1.]) @ full.get_best_affine()[:3]
+            spacing = tuple(float(s) for s in full.get_zooms()[:3])
+            return Geometry(spacing, tuple(lps[:, 3]), tuple((lps[:, :3] / spacing).ravel()))
     import SimpleITK as sitk
     reader = sitk.ImageFileReader()
     reader.SetFileName(path)

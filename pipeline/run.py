@@ -268,6 +268,8 @@ def process(volume: Volume, geometry: Geometry, models: dict, output: str, devic
     axcodes = nib.aff2axcodes(volume.affine)
     if 'universal' in models:
         return process_universal(volume, geometry, axcodes, models, output, device, clock, writers)
+    if volume.full_shape is not None:
+        raise ValueError('уменьшенный снимок понимает только профиль universal: у других сетей своя сетка')
     pending = []
     scan, back = Orientation(axcodes, SCAN_AXES), Orientation(SCAN_AXES, axcodes)
     tips = Orientation(SCAN_AXES, TIPS_AXES)
@@ -315,8 +317,9 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
     network = Orientation(axcodes, UNIVERSAL_AXES)
     with torch.inference_mode():
         raw = network.apply(torch.from_numpy(volume.raw).to(device)).contiguous()
+        full_shape = volume.full_shape and network.shape(volume.full_shape)
         labels = models['universal'].result().segment([raw], network.spacing(geometry.spacing), volume.slope,
-                                                      volume.intercept)
+                                                      volume.intercept, full_shape)
         del raw
         combined = network.undo(translate(labels, universal_table(device)))
         del labels

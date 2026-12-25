@@ -12,7 +12,7 @@ import itertools
 import os
 import threading
 import weakref
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -80,11 +80,14 @@ class Predictor(nnUNetPredictorStreaming):
     # ------------------------------------------------------------------------------------------------ подготовка ----
     @torch.inference_mode()
     def preprocess(self, channels: List[torch.Tensor], spacing: Sequence[float], slope: float = 1.,
-                   intercept: float = 0.) -> Tuple[torch.Tensor, dict]:
+                   intercept: float = 0., full_shape: Optional[Sequence[int]] = None) -> Tuple[torch.Tensor, dict]:
         """
         channels: тензоры (z, y, x) любого числового типа на видеокарте; истинное значение нулевого канала равно
         value * slope + intercept. Шаги те же и в том же порядке, что в DefaultPreprocessor.run_case_npy.
+        full_shape: каналы уже пересчитаны на сетку сети из снимка такого размера, spacing - шаг того снимка.
         """
+        if full_shape is not None:
+            return self._already_resampled(channels, [float(s) for s in spacing], slope, intercept, tuple(full_shape))
         forward = self.plans_manager.transpose_forward
         channels = [c.permute(*forward) for c in channels]
         scales = [(slope, intercept)] + [(1., 0.)] * (len(channels) - 1)
@@ -113,6 +116,24 @@ class Predictor(nnUNetPredictorStreaming):
             out.append(resize_cubic(c, new_shape, prepare=self._normalizer(i, c, a, b)))
         return torch.stack(out), properties
 
+    def _already_resampled(self, channels, spacing, slope, intercept, full_shape) -> Tuple[torch.Tensor, dict]:
+        """Остаётся нормализация: она линейна, поэтому после пересчёта сетки даёт то же, что и до него."""
+        forward = self.plans_manager.transpose_forward
+        channels = [c.permute(*forward) for c in channels]
+        full_shape = tuple(full_shape[i] for i in forward)
+        original_spacing = [spacing[i] for i in forward]
+        target = self.configuration_manager.spacing
+        shape, expected = tuple(channels[0].shape), compute_new_shape(full_shape, original_spacing, target)
+        if len(target) != 3 or max(abs(a - b) for a, b in zip(shape, expected)) > 1:
+            raise ValueError(f'уменьшенный снимок {shape} не в сетке сети: из {full_shape} с шагом {original_spacing} '
+                             f'мм должно получиться {tuple(int(n) for n in expected)}')
+        data = [self._normalizer(i, c, a, b)(c) for i, (c, (a, b)) in
+                enumerate(zip(channels, [(slope, intercept)] + [(1., 0.)] * (len(channels) - 1)))]
+        return torch.stack(data), {
+            'spacing': spacing, 'shape_before_cropping': full_shape,
+            'bbox_used_for_cropping': [[0, n] for n in full_shape],
+            'shape_after_cropping_and_before_resampling': full_shape}
+
     def _normalizer(self, channel: int, volume: torch.Tensor, slope: float, intercept: float):
         scheme = self.configuration_manager.normalization_schemes[channel]
         if self.configuration_manager.use_mask_for_norm[channel]:
@@ -129,9 +150,9 @@ class Predictor(nnUNetPredictorStreaming):
     # ---------------------------------------------------------------------------------------------- предсказание ----
     @torch.inference_mode()
     def segment(self, channels: List[torch.Tensor], spacing: Sequence[float], slope: float = 1.,
-                intercept: float = 0.) -> torch.Tensor:
-        """Каналы (z, y, x) -> метки uint8 в той же сетке, на видеокарте."""
-        data, properties = self.preprocess(channels, spacing, slope, intercept)
+                intercept: float = 0., full_shape: Optional[Sequence[int]] = None) -> torch.Tensor:
+        """Каналы (z, y, x) -> метки uint8 в той же сетке (в сетке full_shape, если она задана), на видеокарте."""
+        data, properties = self.preprocess(channels, spacing, slope, intercept, full_shape)
         return self._predict_case(data, properties, None, torch.half)
 
     @torch.inference_mode()
