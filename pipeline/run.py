@@ -13,10 +13,14 @@
 151..185 молочные зубы (FDI + 100, только universal).
 """
 import argparse
+import gc
 import glob
+import json
 import os
 import sys
+import tempfile
 import time
+import traceback
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
@@ -183,8 +187,12 @@ def universal_table(device):
 
 
 def check_sides(labels, axcodes):
-    """Правые зубы (1x, 4x) должны лежать справа от левых (2x, 3x). Иначе неверна ориентация в файле или ошиблась сеть."""
+    """
+    Правые зубы (1x, 4x) должны лежать справа от левых (2x, 3x). Иначе неверна ориентация в файле или ошиблась сеть.
+    Возвращает список предупреждений.
+    """
     import torch
+    problems = []
     across = next(i for i, code in enumerate(axcodes) if code in 'LR')
     dim = 2 - across
     others = [d for d in range(3) if d != dim]
@@ -198,7 +206,9 @@ def check_sides(labels, axcodes):
         if None in centre:
             continue
         if (centre[0] > centre[1]) != (axcodes[across] == 'R'):
-            print(f'!!! {jaw}: правые и левые зубы стоят не на своих сторонах, проверьте ориентацию снимка', flush=True)
+            problems.append(f'{jaw}: правые и левые зубы стоят не на своих сторонах, проверьте ориентацию снимка')
+            print(f'!!! {problems[-1]}', flush=True)
+    return problems
 
 
 def merge(jaws, teeth, full: Geometry, part: Geometry):
@@ -251,7 +261,7 @@ def load_models(pool: ThreadPoolExecutor, roots: dict, profile: dict, device, co
 
 def process(volume: Volume, geometry: Geometry, models: dict, output: str, device, clock: Clock,
             writers: ThreadPoolExecutor) -> dict:
-    """Один снимок. models: {имя: Future с Predictor}. Возвращает маски (на видеокарте), чтобы их можно было сверить."""
+    """Один снимок. models: {имя: Future с Predictor}. Возвращает маски (на видеокарте) и список предупреждений."""
     import nibabel as nib
     import torch
     from .orientation import Orientation
@@ -280,7 +290,7 @@ def process(volume: Volume, geometry: Geometry, models: dict, output: str, devic
         teeth = models['teeth'].result().segment([ct], spacing)
         clock(f'TIPs 803: зубы, сетка {tuple(ct.shape[::-1])}')
         teeth = tips.undo(to_fdi(models['numbers'].result().segment([ct, offset_map(teeth)], spacing)))
-        check_sides(teeth, SCAN_AXES)
+        problems = check_sides(teeth, SCAN_AXES)
         clock('TIPs 812: номера зубов')
 
         combined = back.apply(merge(jaws, teeth, full, part))
@@ -294,7 +304,7 @@ def process(volume: Volume, geometry: Geometry, models: dict, output: str, devic
         for p in pending:
             p.result()
         clock('запись')
-    return {'combined': combined, 'jaws': jaws, 'teeth': teeth}
+    return {'combined': combined, 'jaws': jaws, 'teeth': teeth, 'warnings': problems}
 
 
 def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict, output: str, device, clock: Clock,
@@ -310,7 +320,7 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
         del raw
         combined = network.undo(translate(labels, universal_table(device)))
         del labels
-        check_sides(combined, axcodes)
+        problems = check_sides(combined, axcodes)
         clock('UniversalLab: зубы, челюсти и канал')
         teeth = torch.where(((combined >= 11) & (combined <= 48)) | (combined > 100), combined, 0)
         jaws = torch.zeros_like(combined)                                 # те же номера, что у DentalSegmentator
@@ -323,10 +333,11 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
                                  os.path.join(output, name + '.nii.gz')) for name, mask in masks.items()]:
             p.result()
         clock('запись')
-    return {'combined': combined, 'jaws': jaws, 'teeth': teeth}
+    return {'combined': combined, 'jaws': jaws, 'teeth': teeth, 'warnings': problems}
 
 
-def report(combined):
+def report(combined) -> dict:
+    """Печатает, что нашлось на снимке. Возвращает {метка: число вокселей}."""
     import torch
     counts = torch.bincount(combined.reshape(-1).int(), minlength=56).cpu().numpy() if combined.numel() < 2 ** 31 \
         else np.bincount(combined.cpu().numpy().ravel(), minlength=56)
@@ -334,6 +345,7 @@ def report(combined):
     for label, count in enumerate(counts):
         if count:
             print(f'  {label:>3} {names.get(label, f"зуб {label}" if label <= 48 else f"молочный зуб {label - 100}")}: {count}')
+    return {label: int(count) for label, count in enumerate(counts) if count}
 
 
 def find_input(folder: str) -> str:
@@ -341,6 +353,55 @@ def find_input(folder: str) -> str:
     if not files:
         raise FileNotFoundError(f'в {folder} нет файлов .nii.gz')
     return files[0]
+
+
+# ------------------------------------------------------------------------------------------------ много снимков ----
+def read(folder: str):
+    path = find_input(folder)
+    return volume_io.read_volume(path), volume_io.read_geometry(path)
+
+
+def write_status(folder: str, status: dict):
+    """status.json появляется последним: если он есть, все файлы снимка уже на месте."""
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as t:
+        json.dump(status, t, ensure_ascii=False)
+    volume_io.publish(t.name, os.path.join(folder, 'status.json'))
+
+
+def run_batch(cases: list, args, models: dict, device, clock: Clock, pool: ThreadPoolExecutor,
+              writers: ThreadPoolExecutor) -> int:
+    """
+    Много снимков одной задачей: INPUT/имя/*.nii.gz -> OUTPUT/имя/. Сеть загружена один раз, следующий снимок читается,
+    пока считается текущий. Ошибка в одном снимке записывается в его status.json и не мешает остальным.
+    """
+    import torch
+    failed = 0
+    ahead = pool.submit(read, os.path.join(args.input, cases[0]))
+    for i, case in enumerate(cases):
+        current, started, output = ahead, time.perf_counter(), os.path.join(args.output, case)
+        ahead = pool.submit(read, os.path.join(args.input, cases[i + 1])) if i + 1 < len(cases) else None
+        print(f'--- снимок {i + 1} из {len(cases)}: {case}', flush=True)
+        try:
+            volume, geometry = current.result()
+            clock('ожидание чтения снимка')
+            result = process(volume, geometry, models, output, device, clock, writers)
+            labels = report(result['combined'])
+            # размеры - чтобы получатель отличил дошедшие файлы от тех, что сетевой диск ещё дописывает
+            files = {name: os.path.getsize(os.path.join(output, name)) for name in sorted(os.listdir(output))
+                     if name.endswith('.nii.gz')}
+            status = {'ok': True, 'warnings': result['warnings'], 'labels': labels, 'files': files}
+        except Exception as error:                          # noqa: BLE001 - остальные снимки должны досчитаться
+            traceback.print_exc()
+            failed += 1
+            status = {'ok': False, 'error': f'{type(error).__name__}: {error}'}
+        volume = geometry = current = result = None         # память видеокарты и машины - следующему снимку
+        if not status['ok']:
+            gc.collect()                                    # трассировка ошибки могла удержать тензоры
+            if device.type == 'cuda':
+                torch.cuda.empty_cache()
+        write_status(output, {**status, 'seconds': round(time.perf_counter() - started, 1)})
+    print(f'Готово снимков: {len(cases) - failed} из {len(cases)}', flush=True)
+    return 1 if failed == len(cases) else 0
 
 
 def main(argv=None) -> int:
@@ -355,14 +416,19 @@ def main(argv=None) -> int:
                         help='папка для кэша компиляции между запусками, необязательная')
     parser.add_argument('--profile', choices=sorted(PROFILES), default=env('PROFILE') or 'universal',
                         help='по умолчанию universal')
+    parser.add_argument('--cases', default=env('CASES', ''),
+                        help='имена папок внутри INPUT через запятую: каждый снимок в своей папке, ответ в OUTPUT/имя')
     args = parser.parse_args(argv)
+    cases = [case.strip() for case in args.cases.split(',') if case.strip()]
 
     clock = Clock()
-    path = find_input(args.input)
-    print(f'Снимок: {path}, профиль: {args.profile}', flush=True)
+    path = None if cases else find_input(args.input)
+    print(f'Снимков: {len(cases)}, профиль: {args.profile}' if cases else f'Снимок: {path}, профиль: {args.profile}',
+          flush=True)
     with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(3) as writers:
         # чтение начинается раньше импорта torch: распаковка идёт вне GIL
-        volume, geometry = pool.submit(volume_io.read_volume, path), pool.submit(volume_io.read_geometry, path)
+        if not cases:
+            volume, geometry = pool.submit(volume_io.read_volume, path), pool.submit(volume_io.read_geometry, path)
         import torch
         from . import compile_cache
         torch.set_num_threads(volume_io.THREADS)
@@ -379,14 +445,20 @@ def main(argv=None) -> int:
                   f'{"найден" if cached else "пока пуст" if caching else "не подключён"}', flush=True)
         roots = {'tips': args.models_tips, 'dental': args.models_dental, 'universal': args.models_universal}
         models = load_models(pool, roots, PROFILES[args.profile], device, compiled)
-        volume, geometry = volume.result(), geometry.result()
+        if not cases:
+            volume, geometry = volume.result(), geometry.result()
         for model in models.values():
             model.result()                                  # нет весов или файл испорчен: лучше узнать до расчёта
-        clock('запуск, чтение снимка и весов')
-        result = process(volume, geometry, models, args.output, device, clock, writers)
+        clock('запуск, чтение весов' if cases else 'запуск, чтение снимка и весов')
+        if cases:
+            code = run_batch(cases, args, models, device, clock, pool, writers)
+        else:
+            result = process(volume, geometry, models, args.output, device, clock, writers)
         if caching and not cached:
             compile_cache.save(args.cache, args.profile)
             clock('сохранение кэша компиляции')
+    if cases:
+        return code
     report(result['combined'])
     print(f'Готово за {time.perf_counter() - clock.start:.1f} с', flush=True)
     return 0
