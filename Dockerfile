@@ -1,32 +1,19 @@
-FROM mihaelbitno/tips:latest
+FROM python:3.12-slim
 
-USER root
-RUN apt-get update && apt-get install -y python3.10-venv && rm -rf /var/lib/apt/lists/*
+# Одна установка torch на все сети. CUDA приходит вместе с колёсами torch, от машины нужен только драйвер NVIDIA.
+# Mamba считается на чистом PyTorch (pipeline/umamba.py), поэтому mamba-ssm и компилятор CUDA не нужны.
+# компилятор C нужен torch.compile (ядра Triton)
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+
+RUN useradd --create-home --uid 1000 user
+WORKDIR /home/user
+COPY pipeline ./pipeline
+COPY tools ./tools
+COPY entrypoint.sh ./entrypoint.sh
+RUN chmod +x entrypoint.sh && python -m compileall -q pipeline
 
 USER user
-
-# Отдельный venv для DentalSegmentator (torch 2.5.1)
-RUN python3 -m venv /home/user/dental-venv
-RUN /home/user/dental-venv/bin/pip install --no-cache-dir --upgrade pip
-
-RUN /home/user/dental-venv/bin/pip install --no-cache-dir \
-    torch==2.5.1 torchvision==0.20.1 \
-    --index-url https://download.pytorch.org/whl/cu118
-
-RUN /home/user/dental-venv/bin/pip install --no-cache-dir "numpy<2"
-
-RUN /home/user/dental-venv/bin/pip install --no-cache-dir \
-    git+https://github.com/MIC-DKFZ/nnUNet.git
-
-RUN /home/user/dental-venv/bin/pip install --no-cache-dir SimpleITK
-
-# Скрипты
-COPY --chown=user:user crop_smart.py /home/user/crop_smart.py
-COPY --chown=user:user merge_labels.py /home/user/merge_labels.py
-COPY --chown=user:user entrypoint.sh /home/user/entrypoint.sh
-
-USER root
-RUN chmod +x /home/user/entrypoint.sh
-USER user
-
 ENTRYPOINT ["/home/user/entrypoint.sh"]

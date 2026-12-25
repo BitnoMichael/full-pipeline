@@ -2,7 +2,7 @@ name: Build Full Pipeline image
 
 on:
   push:
-    branches: [main]
+    branches: [main, test]
   workflow_dispatch:
 
 jobs:
@@ -25,6 +25,6 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/full-pipeline:latest
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/full-pipeline:${{ github.ref_name == 'main' && 'latest' || 'test' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
