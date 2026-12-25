@@ -12,6 +12,7 @@ import itertools
 import os
 import threading
 import weakref
+from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -29,18 +30,34 @@ from .resample import resize_cubic
 from .umamba import build_umamba_bot
 
 
+@dataclass(frozen=True)
+class ToothLimit:
+    """
+    Как узнать окно, в котором сеть сорвалась: приняла кость за один огромный зуб. Чаще всего это окна позади зубного ряда,
+    зубов в них мало или нет. От яркости снимка срывы зависят непредсказуемо: одна и та же поправка один снимок лечит, а
+    другой портит. Самый большой зуб в здоровом окне - 1.4 см3, в сорвавшемся бывает до 35 см3 (пять пациентов).
+    """
+    teeth: Tuple[int, int]                    # классы отдельных зубов: первый и последний
+    bones: Tuple[int, ...]                    # чем на самом деле может быть кость в таком окне
+    volume: float = 4000.                     # мм3. С запасом: ложная тревога хуже, она отнимает у окна настоящие зубы
+
+
 class Predictor(nnUNetPredictorStreaming):
     # Ядра Triton движка экономят полсекунды на снимок, но в новом контейнере 4-5 секунд компилируются. Ответ тот же
     _use_triton_kernels = False
+    # Вес сорвавшегося окна рядом со здоровыми. Не ноль: угол снимка бывает виден только из него
+    WHISPER = 0.1
 
     def __init__(self, name: str, device: torch.device, tile_step_size: float, use_mirroring: bool,
-                 mirror_batch: int = 1, compile_network: bool = False):
+                 mirror_batch: int = 1, compile_network: bool = False, limit: Optional[ToothLimit] = None):
         super().__init__(tile_step_size=tile_step_size, use_gaussian=True, use_mirroring=use_mirroring,
                          perform_everything_on_device=True, device=device, allow_tqdm=False, quiet=True,
                          compile=False, feature_ring=False)
         self.name = name
         self.mirror_batch = max(1, mirror_batch)
         self.compile_network = compile_network
+        self.limit = limit
+        self.windows = self.collapsed = 0                                # окон в последнем снимке, из них сорвалось
 
     # ------------------------------------------------------------------------------------------- загрузка модели ----
     def load(self, model_dir: str, fold: str, checkpoints: Sequence[str]) -> 'Predictor':
@@ -153,10 +170,36 @@ class Predictor(nnUNetPredictorStreaming):
                 intercept: float = 0., full_shape: Optional[Sequence[int]] = None) -> torch.Tensor:
         """Каналы (z, y, x) -> метки uint8 в той же сетке (в сетке full_shape, если она задана), на видеокарте."""
         data, properties = self.preprocess(channels, spacing, slope, intercept, full_shape)
+        self.windows = self.collapsed = 0
         return self._predict_case(data, properties, None, torch.half)
 
     @torch.inference_mode()
     def _internal_maybe_mirror_and_predict(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self._predict_window(x)
+        self.windows += 1
+        return logits if self.limit is None else self._mistrust_collapsed(logits)
+
+    def _mistrust_collapsed(self, logits: torch.Tensor) -> torch.Tensor:
+        """
+        Ответ окна (1, классы, z, y, x). Если какой-то зуб в нём больше возможного, окно теряет право называть зубы: везде,
+        где зуб обогнал кость, они меняются местами. Кость от фона такое окно отличает верно. Голос его становится тихим,
+        поэтому настоящие зубы в нём называют соседние окна.
+        """
+        first, last = self.limit.teeth
+        best = logits[0].argmax(0)
+        voxels = torch.bincount(best.reshape(-1), minlength=logits.shape[1])[first:last + 1].max()
+        if float(voxels) * float(np.prod(self.configuration_manager.spacing)) <= self.limit.volume:
+            return logits
+        self.collapsed += 1
+        out, bones = logits[0], list(self.limit.bones)
+        out.sub_(out.amax(0))
+        # не только там, где зуб победил: рядом с фоном он бывает вторым и при пересчёте в мелкую сетку вышел бы первым
+        gap = (out[first:last + 1].amax(0) - out[bones].amax(0)).clamp_(min=0)
+        out[bones] += gap
+        out[first:last + 1] -= gap
+        return logits.mul_(self.WHISPER)
+
+    def _predict_window(self, x: torch.Tensor) -> torch.Tensor:
         """Как в nnU-Net, но отражённые копии плитки можно подавать пачками (mirror_batch)."""
         if self.mirror_batch == 1 or not self.use_mirroring or self.allowed_mirroring_axes is None:
             return super()._internal_maybe_mirror_and_predict(x)

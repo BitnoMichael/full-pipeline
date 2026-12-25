@@ -186,6 +186,18 @@ def universal_table(device):
     return table
 
 
+def check_sizes(labels, spacing, limit: float = 4000.):
+    """Зуб не бывает больше limit мм3: значит, сеть приняла за него кость. Возвращает список предупреждений."""
+    import torch
+    counts = sum(torch.bincount(part.reshape(-1).int(), minlength=256) for part in labels.split(32))
+    volumes = (counts.double() * float(np.prod(spacing))).cpu().numpy()
+    problems = [f'зуб {label if label <= 48 else label - 100}: {volumes[label] / 1000:.1f} см3, сеть приняла за него кость'
+                for label in (*range(11, 49), *range(151, 186)) if volumes[label] > limit]
+    for problem in problems:
+        print(f'!!! {problem}', flush=True)
+    return problems
+
+
 def check_sides(labels, axcodes):
     """
     Правые зубы (1x, 4x) должны лежать справа от левых (2x, 3x). Иначе неверна ориентация в файле или ошиблась сеть.
@@ -242,11 +254,12 @@ def model_dir(root: str, pattern: str, model: str) -> str:
 
 def load_models(pool: ThreadPoolExecutor, roots: dict, profile: dict, device, compiled=()):
     """Загрузка сетей профиля параллельно с чтением снимка. compiled: какие компилировать. Возвращает {имя: Future}."""
-    from .predictor import Predictor
+    from .predictor import Predictor, ToothLimit
+    limits = {'universal': ToothLimit(teeth=(1, 52), bones=(53, 54, 55))}            # классы см. universal_table
 
     def load(key, title, *args):
-        return Predictor(title, device, profile['step'][key], profile['mirror'], MIRROR_BATCH, key in compiled
-                         ).load(*args)
+        return Predictor(title, device, profile['step'][key], profile['mirror'], MIRROR_BATCH, key in compiled,
+                         limits.get(key)).load(*args)
 
     checkpoints = ['checkpoint_best.pth', 'checkpoint_final.pth']
     networks = {
@@ -318,12 +331,15 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
     with torch.inference_mode():
         raw = network.apply(torch.from_numpy(volume.raw).to(device)).contiguous()
         full_shape = volume.full_shape and network.shape(volume.full_shape)
-        labels = models['universal'].result().segment([raw], network.spacing(geometry.spacing), volume.slope,
-                                                      volume.intercept, full_shape)
+        predictor = models['universal'].result()
+        labels = predictor.segment([raw], network.spacing(geometry.spacing), volume.slope, volume.intercept, full_shape)
         del raw
+        if predictor.collapsed:
+            print(f'Сеть сорвалась в {predictor.collapsed} окнах из {predictor.windows}: приняла кость за зуб. Зубы там '
+                  f'названы по соседним окнам', flush=True)
         combined = network.undo(translate(labels, universal_table(device)))
         del labels
-        problems = check_sides(combined, axcodes)
+        problems = check_sides(combined, axcodes) + check_sizes(combined, geometry.spacing)
         clock('UniversalLab: зубы, челюсти и канал')
         teeth = torch.where(((combined >= 11) & (combined <= 48)) | (combined > 100), combined, 0)
         jaws = torch.zeros_like(combined)                                 # те же номера, что у DentalSegmentator
