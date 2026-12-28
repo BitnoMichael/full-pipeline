@@ -327,6 +327,7 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
     """То же одной сетью: зубы, челюсти и канал за один проход. Все маски в сетке снимка."""
     import torch
     from .orientation import Orientation
+    from .teeth import unite_split_teeth
     network = Orientation(axcodes, UNIVERSAL_AXES)
     with torch.inference_mode():
         raw = network.apply(torch.from_numpy(volume.raw).to(device)).contiguous()
@@ -339,7 +340,8 @@ def process_universal(volume: Volume, geometry: Geometry, axcodes, models: dict,
                   f'названы по соседним окнам', flush=True)
         combined = network.undo(translate(labels, universal_table(device)))
         del labels
-        problems = check_sides(combined, axcodes) + check_sizes(combined, geometry.spacing)
+        problems = unite_split_teeth(combined, geometry.spacing[::-1])
+        problems += check_sides(combined, axcodes) + check_sizes(combined, geometry.spacing)
         clock('UniversalLab: зубы, челюсти и канал')
         teeth = torch.where(((combined >= 11) & (combined <= 48)) | (combined > 100), combined, 0)
         jaws = torch.zeros_like(combined)                                 # те же номера, что у DentalSegmentator
